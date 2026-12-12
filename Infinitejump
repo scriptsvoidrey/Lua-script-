@@ -1,0 +1,241 @@
+-- Infinite Jump (anti-exploit bypass)
+-- Un press = un salto. En el suelo salta el juego, en el aire salta el script.
+-- X = activar / desactivar
+
+local CFG = {
+    Enabled     = true,
+    ToggleKey   = Enum.KeyCode.X,
+    Cooldown    = 0.08,
+    Method      = "ChangeState",
+    Watchdog    = true,
+    Sniff       = true,
+    AutoBackoff = true,
+    Scan        = true,
+    Debug       = false,
+}
+
+if getgenv().InfiniteJumpLoaded then
+    pcall(function() getgenv().InfiniteJumpUnload() end)
+end
+getgenv().InfiniteJumpLoaded = true
+
+local Players = game:GetService("Players")
+local UIS     = game:GetService("UserInputService")
+local LP      = Players.LocalPlayer
+
+local conns, originals = {}, {}
+local lastPress = 0
+local destroying = false
+local AC = { remotes = {}, scripts = {}, signals = 0 }
+local lastSignal = 0
+
+local function safe(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok and CFG.Debug then warn("[IJ] " .. tostring(err)) end
+    return ok
+end
+
+local function getHum()
+    local char = LP.Character
+    if not char then return nil, nil end
+    return char:FindFirstChildOfClass("Humanoid"), char:FindFirstChild("HumanoidRootPart")
+end
+
+local function notify(txt)
+    safe(function()
+        game:GetService("StarterGui"):SetCore("SendNotification",
+            { Title = "Infinite Jump", Text = txt, Duration = 2 })
+    end)
+end
+
+local function canJump()
+    if not CFG.Enabled then return false end
+    if UIS:GetFocusedTextBox() then return false end
+    return true
+end
+
+-- escaner anti-cheat
+local PATTERNS = {
+    "anticheat", "anti_cheat", "anti cheat", "ac_", "_ac", "acdetect",
+    "exploit", "cheat", "detect", "kick", "suspect", "sanity",
+    "guard", "sentinel", "watchdog", "monitor", "verify", "validate",
+    "speedcheck", "jumpcheck",
+}
+local SIGWORDS = { "jump", "exploit", "cheat", "suspect", "kick", "detect", "anti", "speed" }
+
+local function classify(name)
+    local n = string.lower(name)
+    for _, p in ipairs(PATTERNS) do
+        if string.find(n, p, 1, true) then return p end
+    end
+end
+
+local function onSignal()
+    AC.signals += 1
+    if CFG.AutoBackoff and os.clock() - lastSignal > 2 then
+        lastSignal = os.clock()
+        CFG.Cooldown = math.min(0.25, CFG.Cooldown * 1.5)
+        if CFG.Cooldown > 0.12 and CFG.Method == "ChangeState" then
+            CFG.Method = "Velocity"
+        end
+    end
+end
+
+local function inspectArgs(args)
+    local parts = {}
+    for i = 1, math.min(#args, 6) do
+        local t = typeof(args[i])
+        if t == "string" or t == "number" then
+            table.insert(parts, tostring(args[i]))
+        end
+    end
+    local joined = string.lower(table.concat(parts, " "))
+    for _, w in ipairs(SIGWORDS) do
+        if string.find(joined, w, 1, true) then
+            onSignal()
+            return
+        end
+    end
+end
+
+local function sniff(remote)
+    if originals[remote] or #AC.remotes > 400 then return end
+    local orig = remote.FireServer
+    if not orig then return end
+    originals[remote] = orig
+
+    local hooked = safe(function()
+        if hookfunction then
+            hookfunction(orig, function(self, ...)
+                if CFG.Sniff then safe(inspectArgs, { ... }) end
+                return orig(self, ...)
+            end)
+        else
+            remote.FireServer = function(self, ...)
+                if CFG.Sniff then safe(inspectArgs, { ... }) end
+                return orig(self, ...)
+            end
+        end
+        return true
+    end)
+
+    if hooked then
+        conns[#conns + 1] = remote.OnClientEvent:Connect(function(...)
+            if CFG.Sniff then safe(inspectArgs, { ... }) end
+        end)
+    end
+end
+
+local function handle(d)
+    if not classify(d.Name) then return end
+    local c = d.ClassName
+    if c == "RemoteEvent" or c == "RemoteFunction" or c == "BindableEvent" then
+        if #AC.remotes > 400 then return end
+        table.insert(AC.remotes, d)
+        sniff(d)
+    elseif c == "Script" or c == "LocalScript" then
+        if #AC.scripts > 200 then return end
+        table.insert(AC.scripts, d)
+    end
+end
+
+conns[#conns + 1] = game.DescendantAdded:Connect(function(d)
+    if CFG.Scan then safe(handle, d) end
+end)
+
+if CFG.Scan then
+    task.spawn(function()
+        task.wait(0.4)
+        local n = 0
+        for _, d in ipairs(game:GetDescendants()) do
+            n += 1
+            if n % 300 == 0 then task.wait() end
+            safe(handle, d)
+        end
+    end)
+end
+
+local function isGrounded()
+    local hum = getHum()
+    if not hum then return true end
+    local ok, mat = pcall(function() return hum.FloorMaterial end)
+    if not ok then return true end
+    return mat ~= Enum.Material.Air
+end
+
+local function rawJump()
+    local hum, root = getHum()
+    if not hum or not root or hum.Health <= 0 then return end
+
+    safe(function()
+        if not hum:GetStateEnabled(Enum.HumanoidStateType.Jumping) then
+            hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+        end
+    end)
+
+    if CFG.Method == "Velocity" then
+        safe(function()
+            local jp = hum.JumpPower
+            if not jp or jp <= 0 then jp = 50 end
+            local v = root.AssemblyLinearVelocity or root.Velocity
+            root.AssemblyLinearVelocity = Vector3.new(v.X, jp, v.Z)
+        end)
+    else
+        safe(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+    end
+end
+
+local function onPress()
+    if not canJump() then return end
+    local now = os.clock()
+    if now - lastPress < CFG.Cooldown then return end
+    lastPress = now
+    if isGrounded() then return end -- en el suelo ya salta el juego
+    rawJump()
+end
+
+conns[#conns + 1] = UIS.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == CFG.ToggleKey then
+        CFG.Enabled = not CFG.Enabled
+        notify(CFG.Enabled and "Activado" or "Desactivado")
+    elseif input.KeyCode == Enum.KeyCode.Space then
+        onPress()
+    end
+end)
+
+conns[#conns + 1] = UIS.JumpRequest:Connect(onPress)
+
+conns[#conns + 1] = task.spawn(function()
+    while not destroying do
+        task.wait(0.5)
+        if CFG.Enabled and CFG.Watchdog then
+            local hum = getHum()
+            if hum then
+                safe(function()
+                    if not hum:GetStateEnabled(Enum.HumanoidStateType.Jumping) then
+                        hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+                    end
+                end)
+            end
+        end
+    end
+end)
+
+conns[#conns + 1] = LP.CharacterAdded:Connect(function(char)
+    task.wait(0.35)
+    local hum = char:WaitForChild("Humanoid", 5)
+    if hum then safe(function()
+        hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+    end) end
+    lastPress = 0
+end)
+
+getgenv().InfiniteJumpUnload = function()
+    destroying = true
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    for remote, orig in pairs(originals) do
+        pcall(function() remote.FireServer = orig end)
+    end
+    getgenv().InfiniteJumpLoaded = false
+end
